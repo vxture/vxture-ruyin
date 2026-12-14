@@ -1,11 +1,22 @@
+/**
+ * Verify split signing through real registry download and package installation.
+ * @package @vxture/ruyin-release
+ * @layer Infrastructure
+ * @category test
+ * @author AI-Generated
+ * @date 2026-12-14
+ */
+// ============================================================================
+// Existing built-runtime registry integration
+// ============================================================================
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {generateKeyPairSync, createHash} from 'node:crypto';
+import {generateKeyPairSync, createHash, sign} from 'node:crypto';
 import {createServer} from 'node:http';
 import {existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync, mkdirSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve, sep} from 'node:path';
-import {signAgentPackage} from './sign-agent-package.mjs';
+import {prepareAgentPackage, assembleAgentPackage} from './sign-agent-package.mjs';
 import {prepareAgentRegistry} from './prepare-agent-registry.mjs';
 
 test('verified signed registry preserves bytes through real download and installation; invalid inputs create no output',async t=>{
@@ -23,11 +34,23 @@ test('verified signed registry preserves bytes through real download and install
     const publisher=generateKeyPairSync('ed25519'),registry=generateKeyPairSync('ed25519');
     const pub=key=>key.export({type:'spki',format:'pem'}),priv=key=>key.export({type:'pkcs8',format:'pem'});
     const trustText=JSON.stringify({version:1,registryKey:pub(registry.publicKey),publisherKeys:{vxture:pub(publisher.publicKey)}});
-    const trustFile=join(root,'trust.json'),publisherKey=join(root,'publisher.pem'),registryKey=join(root,'registry.pem');
-    writeFileSync(trustFile,trustText);writeFileSync(publisherKey,priv(publisher.privateKey));writeFileSync(registryKey,priv(registry.privateKey));
+    const trustFile=join(root,'trust.json'),publisherKey=join(root,'publisher.pem');
+    writeFileSync(trustFile,trustText);writeFileSync(publisherKey,priv(publisher.privateKey));
     const unsigned=join(root,'unsigned.ruyinpkg'),signed=join(root,'signed.ruyinpkg');
     writeFileSync(unsigned,packProduct(resolve('products/bidproposal')).buffer);
-    await signAgentPackage({input:unsigned,output:signed,publisherKey,registryKey,trustFile,runtimeVersion:'0.2.1-beta.1'});
+    const prepared=join(root,'prepared'),signatureFile=join(root,'SIGNATURE');
+    await prepareAgentPackage({input:unsigned,output:prepared,publisherKey,trustFile,runtimeVersion:'0.2.1-beta.1'});
+    const checksums=readFileSync(join(prepared,'CHECKSUMS'));
+    const publisherSignature=readFileSync(join(prepared,'publisher.sig'),'utf8').trim();
+    // Fixture-only platform v1 countersignature, never a production key or service.
+    const payload=Buffer.from(JSON.stringify(['ruyinpkg-registry-ed25519-v1','vxture',
+      createHash('sha256').update(checksums).digest('hex'),publisherSignature]));
+    writeFileSync(signatureFile,JSON.stringify({version:1,publisher:'vxture',publisherSignature,
+      registrySignature:sign(null,payload,registry.privateKey).toString('base64')})+'\n');
+    rmSync(publisherKey);
+    await assembleAgentPackage({input:unsigned,output:signed,prepared,signatureFile,trustFile,runtimeVersion:'0.2.1-beta.1'});
+    assert.equal(existsSync(publisherKey),false);
+    assert.equal(existsSync(join(root,'registry.pem')),false);
     const bytes=readFileSync(signed),outDir=join(root,'published');
     server=createServer((req,res)=>{
       const relative=req.url==='/products/index.json'?'index.json':req.url==='/products/bidproposal/bidproposal-1.0.0.ruyinpkg'?'bidproposal/bidproposal-1.0.0.ruyinpkg':null;
