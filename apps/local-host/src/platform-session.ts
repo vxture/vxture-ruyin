@@ -74,8 +74,9 @@ export interface PlatformSessionConfig {
   log?: (line: string) => void;
 }
 
-/** 封存在磁盘上的东西。**只有会话号**——没有任何令牌。 */
+/** The sealed session and the API origin that issued it. */
 interface PersistedSession {
+  origin: string;
   rpsid: string;
   /** 本地记的过期时刻（epoch 毫秒），到点前不必问服务端。只是省一次往返，不是判据。 */
   expiresAt: number;
@@ -323,6 +324,8 @@ export function projectIdentity(
 // ============================================================================
 
 export class PlatformSession {
+  private readonly config: Readonly<PlatformSessionConfig>;
+  private readonly apiOrigin: string;
   private productDisplay?:ProductDisplayMetadata;
   private rpsidValue?: string;
   private expiresAt = 0;
@@ -337,10 +340,16 @@ export class PlatformSession {
   private readCache = new Map<string, { body: unknown; expiresAt: number }>();
 
   constructor(
-    private readonly config: PlatformSessionConfig,
+    config: PlatformSessionConfig,
     private readonly keys: KeyManager,
     dataDir: string,
   ) {
+    this.config = { ...config };
+    const base = new URL(this.config.consoleBase);
+    if (base.protocol !== "https:" && base.protocol !== "http:") {
+      throw new Error("Platform API base must use HTTP or HTTPS");
+    }
+    this.apiOrigin = base.origin;
     this.sessionPath = join(dataDir, "platform", "session.bin");
     this.restore();
   }
@@ -353,10 +362,16 @@ export class PlatformSession {
     if (!existsSync(this.sessionPath)) return;
     try {
       const raw = this.keys.open(readFileSync(this.sessionPath));
-      const saved = JSON.parse(raw.toString("utf8")) as PersistedSession;
-      /* 过期的直接丢，不留着试。留着只会让第一次调用拿到 401 —— 那时用户已经在
-         界面上了，报错比启动时静默重登录更打断人。 */
-      if (saved.expiresAt > Date.now()) {
+      const saved = JSON.parse(raw.toString("utf8")) as Partial<PersistedSession> | null;
+      // Legacy records and records from another origin require a fresh sign-in.
+      if (
+        saved?.origin === this.apiOrigin &&
+        typeof saved.rpsid === "string" &&
+        saved.rpsid.length > 0 &&
+        typeof saved.expiresAt === "number" &&
+        Number.isFinite(saved.expiresAt) &&
+        saved.expiresAt > Date.now()
+      ) {
         this.rpsidValue = saved.rpsid;
         this.expiresAt = saved.expiresAt;
       } else {
@@ -372,15 +387,17 @@ export class PlatformSession {
     }
   }
 
-  private persist(value: PersistedSession | undefined = this.rpsidValue ? {
-      rpsid: this.rpsidValue,
-      expiresAt: this.expiresAt,
-    } : undefined): void {
-    if(!value)return;
+  private persist(rpsid: string, expiresAt: number): void {
+    const value: PersistedSession = { origin: this.apiOrigin, rpsid, expiresAt };
     mkdirSync(dirname(this.sessionPath), { recursive: true });
-    const stage=this.sessionPath+".pending-"+randomBytes(8).toString("hex");
-    try{writeFileSync(stage,this.keys.seal(Buffer.from(JSON.stringify(value),"utf8")),{flag:"wx"});renameSync(stage,this.sessionPath);}
-    finally{rmSync(stage,{force:true});}
+    const stage = this.sessionPath + ".pending-" + randomBytes(8).toString("hex");
+    try {
+      const sealed = this.keys.seal(Buffer.from(JSON.stringify(value), "utf8"));
+      writeFileSync(stage, sealed, { flag: "wx" });
+      renameSync(stage, this.sessionPath);
+    } finally {
+      rmSync(stage, { force: true });
+    }
   }
 
   async organizations():Promise<OrganizationOption[]> {
@@ -442,7 +459,7 @@ export class PlatformSession {
         current();
         if(response.status===404){await new Promise(resolve=>setTimeout(resolve,CLAIM_POLL_INTERVAL_MS));continue;}
         if(!response.ok)throw new OrganizationSwitchError(502,"ORG_SWITCH_AUTH_FAILED","Organization authorization failed");
-        const candidate=await response.json() as Partial<PersistedSession>&{expiresInSec?:number};current();
+        const candidate=await response.json() as {rpsid?:string;expiresInSec?:number};current();
         if(typeof candidate.rpsid!=="string"||!candidate.rpsid||!Number.isFinite(candidate.expiresInSec)||candidate.expiresInSec!<=0)
           throw new OrganizationSwitchError(502,"ORG_SWITCH_AUTH_FAILED","Invalid authorization response");
         const read=async(path:string)=>{
@@ -455,9 +472,13 @@ export class PlatformSession {
         if(me?.id!==attempt.userId||me?.accountStatus==="deleting"||scope?.mode!=="tenant"||scope?.id?.toLowerCase()!==target.tenantId||
           scope?.workspace?.toLowerCase()!==target.workspaceId||!switchableOrganizationOptions(workspaces,scope,spaces).some(row=>row.tenantId===target.tenantId&&row.workspaceId===target.workspaceId&&row.current))
           throw new OrganizationSwitchError(409,"ORG_SWITCH_SCOPE_MISMATCH","Authorized account or workspace does not match the requested organization");
-        const saved={rpsid:candidate.rpsid,expiresAt:Date.now()+candidate.expiresInSec!*1000};
+        const expiresAt = Date.now() + candidate.expiresInSec! * 1000;
         // Persist before changing any in-memory identity. A failed write leaves the old session usable.
-        this.persist(saved);this.rpsidValue=saved.rpsid;this.expiresAt=saved.expiresAt;this.sessionVersion++;this.readCache.clear();
+        this.persist(candidate.rpsid, expiresAt);
+        this.rpsidValue = candidate.rpsid;
+        this.expiresAt = expiresAt;
+        this.sessionVersion++;
+        this.readCache.clear();
         attempt.view={...attempt.view,state:"completed"};return;
       }
       attempt.view={...attempt.view,state:"expired"};
@@ -559,6 +580,7 @@ export class PlatformSession {
           ...(this.config.desktopDevice ? { device: this.config.desktopDevice } : {}),
           ...(releaseDeviceId ? { releaseDeviceId } : {}) }),
         signal: AbortSignal.timeout(12_000),
+        redirect: "error",
       }).catch(() => undefined);
       current();
       // A replacement is a mutation: never silently repeat it after an ambiguous
@@ -576,13 +598,14 @@ export class PlatformSession {
         if (typeof body.rpsid !== "string" || !body.rpsid || !Number.isFinite(body.expiresInSec) || body.expiresInSec <= 0) {
           throw new NotSignedInError("invalid claim response");
         }
+        const expiresAt = Date.now() + body.expiresInSec * 1000;
+        this.persist(body.rpsid, expiresAt);
         this.readCache.clear();
         this.sessionVersion++;
         this.rpsidValue = body.rpsid;
-        this.expiresAt = Date.now() + body.expiresInSec * 1000;
+        this.expiresAt = expiresAt;
         this.pending = undefined;
         this.desktopLogin = undefined;
-        this.persist();
         return;
       }
       if (res?.status === 409) {
@@ -671,8 +694,13 @@ export class PlatformSession {
     const version = this.sessionVersion;
     const rpsid = this.rpsid();
     if (!rpsid) throw new NotSignedInError();
-    const res = await fetch(new URL(path, this.config.consoleBase), {
+    const url = new URL(path, this.config.consoleBase);
+    if (url.origin !== this.apiOrigin) {
+      throw new Error("Platform session requests must stay on the configured API origin");
+    }
+    const res = await fetch(url, {
       ...init,
+      redirect: "error",
       headers: {
         ...(init?.headers ?? {}),
         "x-vxture-session": rpsid,
@@ -970,6 +998,7 @@ export class PlatformSession {
     try {
       const res = await fetch(new URL(PLATFORM_READS.me, this.config.consoleBase), {
         headers: { "x-vxture-session": rpsid },
+        redirect: "error",
         signal: AbortSignal.timeout(12_000),
       });
       return res.status === 401;
