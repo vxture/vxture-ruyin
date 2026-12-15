@@ -9,13 +9,14 @@ import type {KeyManager} from "./keys.js";
 
 const personal="11111111-1111-4111-8111-111111111111",org="22222222-2222-4222-8222-222222222222";
 const ws1="33333333-3333-4333-8333-333333333333",ws2="44444444-4444-4444-8444-444444444444";
+const CONSOLE_ORIGIN = "https://console.test";
 const rows=(candidate=false)=>[{tenantId:personal,tenantName:"个人空间",tenantType:"personal",workspaceId:ws1,workspaceName:"默认工作区",isCurrent:!candidate},
  {tenantId:org,tenantName:"测试组织全名",tenantType:"organization",workspaceId:ws2,workspaceName:"组织工作区",isCurrent:candidate}];
 const json=(value:unknown,status=200)=>new Response(JSON.stringify(value),{status,headers:{"content-type":"application/json","cache-control":"max-age=60"}});
 function pending<T>(){let resolve!:(v:T)=>void;const promise=new Promise<T>(ok=>{resolve=ok;});return {promise,resolve};}
 function rig(t:TestContext,over?:(path:string,init:RequestInit)=>Promise<Response>|Response|undefined){
  const dir=mkdtempSync(join(tmpdir(),"ruyin-org-switch-")),file=join(dir,"platform/session.bin"),seal=(b:Buffer)=>Buffer.concat([Buffer.from("sealed:"),b]);
- mkdirSync(join(dir,"platform"));writeFileSync(file,seal(Buffer.from(JSON.stringify({rpsid:"old",expiresAt:Date.now()+3600000}))));
+ mkdirSync(join(dir,"platform"));writeFileSync(file,seal(Buffer.from(JSON.stringify({origin:CONSOLE_ORIGIN,rpsid:"old",expiresAt:Date.now()+3600000}))));
  const keys={seal,open:(b:Buffer)=>b.subarray(7)} as KeyManager;
  const calls:{path:string;init:RequestInit}[]=[];
  t.mock.method(globalThis,"fetch",async(input:string|URL|Request,init:RequestInit={})=>{
@@ -28,7 +29,7 @@ function rig(t:TestContext,over?:(path:string,init:RequestInit)=>Promise<Respons
   if(path==="/api/tenant-context")return json({mode:"tenant",id:candidate?org:personal,workspace:candidate?ws2:ws1});
   return json(null,404);
  });
- const session=new PlatformSession({consoleBase:"https://console.test",desktopDevice:{id:"same-installation",name:"SYNTHETIC-PC",platform:"win32"}},keys,dir);
+ const session=new PlatformSession({consoleBase:CONSOLE_ORIGIN,desktopDevice:{id:"same-installation",name:"SYNTHETIC-PC",platform:"win32"}},keys,dir);
  t.after(()=>rmSync(dir,{recursive:true,force:true}));return {session,keys,file,calls};
 }
 
@@ -41,7 +42,9 @@ test("authorized options are projected without roles/secrets; scoped switch pers
  assert.equal(JSON.stringify(r.session.organizationSwitchStatus()).includes("secret"),false);
  await r.session.completeOrganizationSwitch(started.requestId);assert.equal(r.session.rpsid(),"new");
  assert.equal(r.session.organizationSwitchStatus()?.state,"completed");assert.notDeepEqual(readFileSync(r.file),before);
- assert.equal(new PlatformSession({consoleBase:"https://console.test"},r.keys,join(r.file,"../..")).rpsid(),"new");
+ const saved = JSON.parse(r.keys.open(readFileSync(r.file)).toString("utf8"));
+ assert.equal(saved.origin, CONSOLE_ORIGIN);
+ assert.equal(new PlatformSession({consoleBase:CONSOLE_ORIGIN},r.keys,join(r.file,"../..")).rpsid(),"new");
  const claim=r.calls.find(call=>call.path.endsWith("/claim"))!;const body=JSON.parse(String(claim.init.body));
  assert.equal(body.device.id,"same-installation");assert.equal(started.authorizeUrl.includes(body.deviceSecret),false);
  assert.equal(r.session.cancelOrganizationSwitch(started.requestId)?.state,"completed");

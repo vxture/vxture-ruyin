@@ -13,7 +13,7 @@
 
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, describe, it } from "node:test";
@@ -48,14 +48,15 @@ function makeDir(): string {
 /** 记下每次 fetch，并按脚本回应。 */
 function stubFetch(
   script: Array<{ status: number; body?: unknown }>,
-): { calls: Array<{ url: string; body: unknown }>; restore: () => void } {
-  const calls: Array<{ url: string; body: unknown }> = [];
+): { calls: Array<{ url: string; body: unknown; redirect?: RequestRedirect }>; restore: () => void } {
+  const calls: Array<{ url: string; body: unknown; redirect?: RequestRedirect }> = [];
   const original = globalThis.fetch;
   let i = 0;
   globalThis.fetch = (async (input: URL | string, init?: RequestInit) => {
     calls.push({
       url: String(input),
       body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      ...(init?.redirect ? { redirect: init.redirect } : {}),
     });
     const step = script[Math.min(i++, script.length - 1)]!;
     return {
@@ -145,8 +146,11 @@ describe("platform-session", () => {
     assert.equal(s.signedIn(), true);
     assert.equal(s.rpsid(), "sess-abc");
 
-    const onDisk = readFileSync(join(dir, "platform", "session.bin"), "utf8");
-    assert.match(onDisk, /sess-abc/);
+    const onDisk = fakeKeys().open(readFileSync(join(dir, "platform", "session.bin"))).toString("utf8");
+    const saved = JSON.parse(onDisk);
+    assert.deepEqual(Object.keys(saved).sort(), ["expiresAt", "origin", "rpsid"]);
+    assert.equal(saved.origin, CONSOLE);
+    assert.equal(saved.rpsid, "sess-abc");
     for (const forbidden of ["refresh_token", "access_token", "id_token"]) {
       assert.equal(
         onDisk.includes(forbidden),
@@ -154,6 +158,101 @@ describe("platform-session", () => {
         `盘上出现了 ${forbidden}`,
       );
     }
+  });
+
+  it("restores an unexpired session on the same normalized origin", async () => {
+    const dir = makeDir();
+    const keys = fakeKeys();
+    const f = stubFetch([{ status: 200, body: { rpsid: "same-origin", expiresInSec: 3600 } }]);
+    restores.push(f.restore);
+
+    const first = new PlatformSession(CONFIG, keys, dir);
+    first.beginLogin();
+    await first.completeLogin();
+
+    const restarted = new PlatformSession({ consoleBase: "https://CONSOLE.test:443/" }, keys, dir);
+    assert.equal(restarted.rpsid(), "same-origin");
+    assert.equal(f.calls.length, 1);
+  });
+
+  it("requires a new login after changing the configured API origin", async () => {
+    const dir = makeDir();
+    const keys = fakeKeys();
+    const f = stubFetch([
+      { status: 200, body: { rpsid: "console-session", expiresInSec: 3600 } },
+      { status: 200, body: { rpsid: "desktop-session", expiresInSec: 3600 } },
+    ]);
+    restores.push(f.restore);
+
+    const first = new PlatformSession(CONFIG, keys, dir);
+    first.beginLogin();
+    await first.completeLogin();
+
+    const desktopConfig = { consoleBase: "https://desktop.test" };
+    const switched = new PlatformSession(desktopConfig, keys, dir);
+    assert.equal(switched.signedIn(), false);
+    assert.equal(existsSync(join(dir, "platform", "session.bin")), false);
+    await assert.rejects(() => switched.fetch("/api/me"), NotSignedInError);
+    assert.equal(f.calls.length, 1);
+
+    assert.equal(new URL(switched.beginLogin()).origin, desktopConfig.consoleBase);
+    await switched.completeLogin();
+    assert.equal(new PlatformSession(desktopConfig, keys, dir).rpsid(), "desktop-session");
+  });
+
+  it("requires a fresh sign-in for a legacy record without an API origin", async () => {
+    const dir = makeDir();
+    const keys = fakeKeys();
+    const cacheDir = join(dir, "platform");
+    const cacheFile = join(cacheDir, "session.bin");
+    const f = stubFetch([{ status: 200 }]);
+    restores.push(f.restore);
+
+    mkdirSync(cacheDir);
+    writeFileSync(cacheFile, keys.seal(Buffer.from(JSON.stringify({
+      rpsid: "legacy-session",
+      expiresAt: Date.now() + 3_600_000,
+    }))));
+
+    const restarted = new PlatformSession(CONFIG, keys, dir);
+    assert.equal(restarted.signedIn(), false);
+    assert.equal(existsSync(cacheFile), false);
+    await assert.rejects(() => restarted.fetch("/api/me"), NotSignedInError);
+    assert.equal(f.calls.length, 0);
+  });
+
+  it("keeps authenticated reads on the origin chosen at construction", async () => {
+    const config = { consoleBase: CONSOLE };
+    const f = stubFetch([
+      { status: 200, body: { rpsid: "active-session", expiresInSec: 3600 } },
+      { status: 200 },
+    ]);
+    restores.push(f.restore);
+
+    const s = new PlatformSession(config, fakeKeys(), makeDir());
+    s.beginLogin();
+    await s.completeLogin();
+    config.consoleBase = "https://desktop.test";
+    await s.fetch("/api/me", { redirect: "follow" });
+
+    assert.equal(f.calls.at(-1)?.url, CONSOLE + "/api/me");
+    assert.equal(f.calls.at(-1)?.redirect, "error");
+    await assert.rejects(() => s.fetch(config.consoleBase), /configured API origin/);
+    assert.equal(f.calls.length, 2);
+  });
+
+  it("leaves sign-in incomplete if the new session cannot be sealed", async () => {
+    const dir = makeDir();
+    const keys = fakeKeys();
+    keys.seal = () => { throw new Error("sealing unavailable"); };
+    const f = stubFetch([{ status: 200, body: { rpsid: "unsealed", expiresInSec: 3600 } }]);
+    restores.push(f.restore);
+
+    const s = new PlatformSession(CONFIG, keys, dir);
+    s.beginLogin();
+    await assert.rejects(s.completeLogin(), /sealing unavailable/);
+    assert.equal(s.signedIn(), false);
+    assert.equal(existsSync(join(dir, "platform", "session.bin")), false);
   });
 
   it("claim 请求带的是原文，而它从未出现在登录 URL 里", async () => {
@@ -167,6 +266,7 @@ describe("platform-session", () => {
     await s.completeLogin();
 
     const claim = f.calls.at(-1)!;
+    assert.equal(claim.redirect, "error");
     const secret = (claim.body as { deviceSecret: string }).deviceSecret;
     assert.match(secret, /^[0-9a-f]{64}$/);
     assert.equal(loginUrl.includes(secret), false, "原文漏进了登录 URL");
@@ -221,6 +321,7 @@ describe("platform-session", () => {
     await assert.rejects(() => s.fetch("/api/subscription/my"), NotSignedInError);
     assert.equal(s.signedIn(), false, "401 之后本地还留着会话");
     assert.equal(existsSync(join(dir, "platform", "session.bin")), false);
+    assert.equal(f.calls.at(-1)?.redirect, "error");
   });
 
   it("带会话的请求把 rpsid 放在请求头里，不放 URL", async () => {
@@ -235,6 +336,7 @@ describe("platform-session", () => {
     await s.fetch("/api/subscription/my");
 
     const call = f.calls.at(-1)!;
+    assert.equal(call.redirect, "error");
     assert.equal(
       call.url.includes("sess-4"),
       false,
